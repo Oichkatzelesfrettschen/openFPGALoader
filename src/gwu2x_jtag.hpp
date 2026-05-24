@@ -80,6 +80,7 @@ class GowinGWU2x: public JtagInterface, private libusb_ll
 	void displayCmd();    // debug purpose: translate sequence to human
 						  // readable sequence
 	bool _verbose;
+	bool _is_gwu2u;       /* true for GWU2U (0x0020), false for GWU2X (0x0120) */
 	cable_t *_cable;
 	struct libusb_device *_usb_dev;
 	struct libusb_device_handle *_dev;

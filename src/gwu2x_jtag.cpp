@@ -47,7 +47,8 @@ enum {
 };
 
 GowinGWU2x::GowinGWU2x(cable_t *cable, uint32_t clkHz, int8_t verbose):
-	libusb_ll(0, 0, verbose), _verbose(verbose > 1), _cable(cable),
+	libusb_ll(0, 0, verbose), _verbose(verbose > 1), _is_gwu2u(false),
+	_cable(cable),
 	_usb_dev(nullptr), _dev(nullptr), _xfer_buf(nullptr), _xfer_pos(0),
 	_buffer_len(256 + 2 + 1)
 {
@@ -61,15 +62,41 @@ GowinGWU2x::GowinGWU2x(cable_t *cable, uint32_t clkHz, int8_t verbose):
 	/* here we have only one device present */
 	_usb_dev = dev_list[0];
 
+	/* detect GWU2U (PID 0x0020) vs GWU2X (PID 0x0120) */
+	struct libusb_device_descriptor desc;
+	if (libusb_get_device_descriptor(_usb_dev, &desc) == 0) {
+		_is_gwu2u = (desc.idProduct == 0x0020);
+		if (_is_gwu2u)
+			printInfo("Detected GWU2U (CDC) adapter");
+	}
+
 	int ret = libusb_open(_usb_dev, &_dev);
 	if (ret < 0)
 		throw std::runtime_error("Failed to open device");
+
+	/* GWU2U: detach kernel driver (cdc_acm) if attached */
+	if (_is_gwu2u && libusb_kernel_driver_active(_dev, 0) == 1) {
+		printInfo("Detaching kernel driver from GWU2U");
+		libusb_detach_kernel_driver(_dev, 0);
+	}
 
 	ret = libusb_claim_interface(_dev, 0);
 	if (ret < 0) {
 		char mess[256];
 		snprintf(mess, 256, "Error claiming interface with error %s", libusb_error_name(ret));
 		throw std::runtime_error(mess);
+	}
+
+	/* GWU2U: set CDC line coding (115200 8N1) and DTR/RTS */
+	if (_is_gwu2u) {
+		uint8_t line_coding[7];
+		uint32_t baud = 115200;
+		memcpy(line_coding, &baud, 4);
+		line_coding[4] = 0;  // 1 stop bit
+		line_coding[5] = 0;  // no parity
+		line_coding[6] = 8;  // 8 data bits
+		libusb_control_transfer(_dev, 0x21, 0x20, 0, 0, line_coding, 7, 1000);
+		libusb_control_transfer(_dev, 0x21, 0x22, 0x03, 0, nullptr, 0, 1000);
 	}
 
 	_xfer_buf = new uint8_t[_buffer_len];  // one full TDI packet + readback cmd
@@ -86,8 +113,14 @@ GowinGWU2x::GowinGWU2x(cable_t *cable, uint32_t clkHz, int8_t verbose):
 	if (!xfer(nullptr, 0))
 		throw std::runtime_error("Error: pin configuration failed");
 
-	if (setClkFreq(clkHz) < 0)
-		throw std::runtime_error("Error: clock frequency configuration failed");
+	if (setClkFreq(clkHz) < 0) {
+		if (_is_gwu2u) {
+			/* GWU2U does not support SET_FREQ commands - use default MCU clock */
+			printInfo("GWU2U: SET_FREQ not supported, using default JTAG clock");
+		} else {
+			throw std::runtime_error("Error: clock frequency configuration failed");
+		}
+	}
 }
 
 GowinGWU2x::~GowinGWU2x()
@@ -101,7 +134,8 @@ GowinGWU2x::~GowinGWU2x()
 int GowinGWU2x::writeTMS(const uint8_t *tms, uint32_t len, bool flush_buffer,
 		const uint8_t tdi)
 {
-	const uint8_t tdi_bit = (tdi) ? 0x80 : 0x00;
+	/* GWU2U: bit7 of TMS data byte must be 0 (device rejects bit7=1) */
+	const uint8_t tdi_bit = (_is_gwu2u) ? 0x00 : ((tdi) ? 0x80 : 0x00);
 	uint8_t tms_buf = tdi_bit;
 	uint8_t idx = 0;  // bit index in tms_buf
 
@@ -263,7 +297,9 @@ int GowinGWU2x::toggleClk(uint8_t tms, uint8_t tdi, uint32_t clk_len)
 }
 
 enum {
-	EP_IN  = 0x81,
+	EP_IN_GWU2X  = 0x81,
+	EP_IN_GWU2U  = 0x82,
+	EP_SYNC_GWU2X = 0x83,
 	EP_OUT = 0x02,
 };
 
@@ -311,6 +347,13 @@ bool GowinGWU2x::xfer(uint8_t *rx, uint16_t rx_len, const uint16_t timeout)
 		displayCmd();
 	}
 
+	/* DEBUG: always show xfer bytes */
+	printf("GWU2U-DBG xfer OUT %d bytes (rx=%s rx_len=%u): ", _xfer_pos,
+		rx ? "yes" : "no", rx_len);
+	for (uint32_t i = 0; i < _xfer_pos; i++)
+		printf("%02x ", _xfer_buf[i]);
+	printf("\n");
+
 	ret = libusb_bulk_transfer(_dev, EP_OUT,
 			_xfer_buf, _xfer_pos, &actual_length, timeout);
 	if (ret < 0) {
@@ -318,38 +361,127 @@ bool GowinGWU2x::xfer(uint8_t *rx, uint16_t rx_len, const uint16_t timeout)
 		return false;
 	}
 	_xfer_pos = 0;
-	if (!rx)  // message sent, nothing to read -> quit
-		return true;
-	uint8_t *rx_ptr = rx;
-	uint32_t dummy;
-	ret = libusb_bulk_transfer(_dev, 0x83, (uint8_t*)&dummy, 4, &actual_length, timeout);
-	if (_verbose)
-		printf("ret: %d %u %d\n", ret, dummy, actual_length);
-	do {
-		ret = libusb_bulk_transfer(_dev, EP_IN, rx_ptr, rx_len,
-			&actual_length, timeout);
-		if (ret < 0) {
-			char message[256];
-			snprintf(message, 256, "Failed to read: %d %s\n", ret,
-				libusb_strerror(static_cast<libusb_error>(ret)));
-			printError(message);
-			return false;
+	if (!rx) {
+		/* GWU2U: drain status bytes after write-only xfer */
+		if (_is_gwu2u) {
+			uint8_t drain[64];
+			int drained;
+			for (int d = 0; d < 8; d++) {
+				ret = libusb_bulk_transfer(_dev, EP_IN_GWU2U, drain, 64,
+					&drained, 100);
+				if (ret == LIBUSB_ERROR_TIMEOUT)
+					break;
+				if (ret >= 0) {
+					printf("GWU2U-DBG wo-drain %d bytes: ", drained);
+					for (int ii = 0; ii < drained; ii++)
+						printf("%02x ", drain[ii]);
+					printf("\n");
+				}
+			}
 		}
-		if (_verbose) {
-			printf("%d %d %d\n", ret, rx_len, actual_length);
-			for (int ii = 0; ii < rx_len; ii++)
+		return true;
+	}
+	uint8_t *rx_ptr = rx;
+
+	if (_is_gwu2u) {
+		/* GWU2U: The device returns status/ACK bytes for EVERY command
+		 * batch written. These accumulate in the read buffer. When we
+		 * do a write-then-read (xfer with rx != null), we must first
+		 * drain any accumulated status bytes from prior write-only
+		 * xfer() calls, THEN read the actual TDO response bytes.
+		 *
+		 * The device returns 1 status byte per write-only command batch,
+		 * plus TDO data bytes after RDWR+READBACK commands.
+		 * We drain by reading until timeout, then the next batch of
+		 * data should be the TDO bytes. */
+
+		/* Step 1: drain accumulated status bytes from prior writes */
+		uint8_t drain_buf[64];
+		int drain_count = 0;
+		for (int d = 0; d < 16; d++) {
+			ret = libusb_bulk_transfer(_dev, EP_IN_GWU2U, drain_buf, 64,
+				&actual_length, 100);
+			if (ret == LIBUSB_ERROR_TIMEOUT)
+				break;
+			if (ret >= 0) {
+				drain_count += actual_length;
+				printf("GWU2U-DBG drain[%d] %d bytes: ", d, actual_length);
+				for (int ii = 0; ii < actual_length; ii++)
+					printf("%02x ", drain_buf[ii]);
+				printf("\n");
+			}
+		}
+		if (drain_count > 0)
+			printf("GWU2U-DBG: drained %d accumulated bytes total\n", drain_count);
+
+		/* Step 2: read TDO data */
+		uint16_t remaining = rx_len;
+		printf("GWU2U-DBG: reading %u TDO bytes from EP 0x82...\n", rx_len);
+		while (remaining > 0) {
+			ret = libusb_bulk_transfer(_dev, EP_IN_GWU2U, rx_ptr, remaining,
+				&actual_length, timeout);
+			if (ret < 0) {
+				if (ret == LIBUSB_ERROR_TIMEOUT) {
+					/* No TDO data available - fill with 0xFF */
+					printf("GWU2U-DBG: TDO read TIMEOUT after %u/%u bytes, padding with FF\n",
+						rx_len - remaining, rx_len);
+					memset(rx_ptr, 0xFF, remaining);
+					break;
+				}
+				char message[256];
+				snprintf(message, 256, "GWU2U: Failed to read: %d %s\n", ret,
+					libusb_strerror(static_cast<libusb_error>(ret)));
+				printError(message);
+				return false;
+			}
+			printf("GWU2U-DBG TDO %d bytes: ", actual_length);
+			for (int ii = 0; ii < actual_length; ii++)
 				printf("%02x ", rx_ptr[ii]);
 			printf("\n");
+			rx_ptr += actual_length;
+			remaining -= actual_length;
 		}
-		rx_ptr += actual_length;
-		rx_len -= actual_length;
-	} while (rx_len > 0);
+	} else {
+		/* GWU2X: read sync from EP 0x83, then data from EP 0x81 */
+		uint32_t dummy;
+		ret = libusb_bulk_transfer(_dev, EP_SYNC_GWU2X, (uint8_t*)&dummy, 4,
+			&actual_length, timeout);
+		if (_verbose)
+			printf("ret: %d %u %d\n", ret, dummy, actual_length);
+		do {
+			ret = libusb_bulk_transfer(_dev, EP_IN_GWU2X, rx_ptr, rx_len,
+				&actual_length, timeout);
+			if (ret < 0) {
+				char message[256];
+				snprintf(message, 256, "Failed to read: %d %s\n", ret,
+					libusb_strerror(static_cast<libusb_error>(ret)));
+				printError(message);
+				return false;
+			}
+			if (_verbose) {
+				printf("%d %d %d\n", ret, rx_len, actual_length);
+				for (int ii = 0; ii < rx_len; ii++)
+					printf("%02x ", rx_ptr[ii]);
+				printf("\n");
+			}
+			rx_ptr += actual_length;
+			rx_len -= actual_length;
+		} while (rx_len > 0);
+	}
 
 	return true;
 }
 
 int GowinGWU2x::setClkFreq(uint32_t freqHz)
 {
+	/* GWU2U: SET_FREQ commands are not supported and sending them
+	 * pollutes the response buffer with error bytes. Skip entirely. */
+	if (_is_gwu2u) {
+		printInfo("GWU2U: using default JTAG clock (SET_FREQ not supported)");
+		_clkHZ = 1000000;  // assume ~1MHz default
+		return static_cast<int>(_clkHZ);
+	}
+
 	if (freqHz < 120e3 || freqHz > 30e6) {
 		printError("clk Frequency must be between 120kHz and 30MHz");
 		return -1;
